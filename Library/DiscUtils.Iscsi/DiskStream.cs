@@ -32,7 +32,31 @@ namespace DiscUtils.Iscsi;
 
 internal class DiskStream : SparseStream
 {
+    /// <summary>
+    /// The most data one SCSI READ or WRITE command of this stream moves when the LUN reports no MAXIMUM TRANSFER
+    /// LENGTH (<see cref="Session.GetMaximumTransferLength"/>): a conservative DiscUtils policy, not a protocol limit.
+    /// It is deliberately independent of the iSCSI limits: MaxRecvDataSegmentLength, MaxBurstLength and
+    /// FirstBurstLength only decide how the data of one command is split into PDUs and sequences (RFC 7143 11.7,
+    /// 13.12-13.14), not how much one command may carry.
+    /// </summary>
+    internal const int DefaultMaxTransferLength = 256 * 1024;
+
+    /// <summary>
+    /// The most data one READ or WRITE command of this stream moves whatever the LUN allows: a DiscUtils policy that
+    /// bounds the time one command holds the connection. It also keeps the block count within READ(10)/WRITE(10)
+    /// (65535 blocks) for blocks of 512 bytes or more.
+    /// <para>
+    /// One exception: a logical block larger than the cap is still transferred whole, one block per command, so a
+    /// command then exceeds the cap. A command must carry whole blocks, and at least one, to make progress; the LUN's
+    /// own limit is always at least one block.
+    /// </para>
+    /// </summary>
+    internal const int MaxTransferLengthCap = 16 << 20;
+
     private readonly int _blockSize;
+
+    /// <summary>The bytes per READ or WRITE command (<see cref="GetBytesPerCommand"/>).</summary>
+    private readonly int _bytesPerCommand;
 
     private readonly long _length;
     private readonly long _lun;
@@ -46,9 +70,36 @@ internal class DiskStream : SparseStream
 
         var capacity = session.GetCapacity(lun);
         _blockSize = capacity.BlockSize;
+        if (_blockSize <= 0)
+        {
+            throw new IOException($"LUN {lun} reports a logical block size of {_blockSize} bytes");
+        }
+
+        _bytesPerCommand = GetBytesPerCommand(session.GetMaximumTransferLength(lun), _blockSize);
         _length = capacity.LogicalBlockCount * capacity.BlockSize;
         CanWrite = access != FileAccess.Read;
         CanRead = access != FileAccess.Write;
+    }
+
+    /// <summary>
+    /// The bytes one READ or WRITE command of the stream moves: the LUN's MAXIMUM TRANSFER LENGTH, at most
+    /// <see cref="MaxTransferLengthCap"/>, or <see cref="DefaultMaxTransferLength"/> if the LUN reports none; in whole
+    /// blocks, and at least one block, as the LUN's limit always allows (a limit is at least one block). So with a block
+    /// larger than the cap or the fallback, a command is that one block, above the cap.
+    /// </summary>
+    /// <param name="deviceLimitBlocks">The LUN's MAXIMUM TRANSFER LENGTH in blocks, or <see langword="null"/>.</param>
+    /// <param name="blockSize">The LUN's logical block size in bytes (positive).</param>
+    /// <returns>A multiple of <paramref name="blockSize"/>.</returns>
+    internal static int GetBytesPerCommand(uint? deviceLimitBlocks, int blockSize)
+    {
+        var policyBytes = deviceLimitBlocks is null ? DefaultMaxTransferLength : MaxTransferLengthCap;
+        var blocks = Math.Max(1L, policyBytes / blockSize);
+        if (deviceLimitBlocks is { } limit)
+        {
+            blocks = Math.Min(blocks, limit);
+        }
+
+        return checked((int)(blocks * blockSize));
     }
 
     public override bool CanRead { get; }
@@ -71,7 +122,24 @@ internal class DiskStream : SparseStream
         set => _position = value;
     }
 
-    public override void Flush() { }
+    /// <summary>
+    /// Requests that the target synchronize its write cache with stable storage (SCSI SYNCHRONIZE CACHE).
+    /// This covers the entire LUN, including writes made through other streams or before this stream was opened.
+    /// A failed or unsupported synchronization is reported to the caller.
+    /// </summary>
+    public override void Flush() => Flush(flushToDisk: true);
+
+    /// <summary>
+    /// Requests a target-wide cache synchronization. iSCSI has no separate buffered data in this stream to flush,
+    /// so both overloads preserve the established <see cref="Flush()"/> behavior and issue SYNCHRONIZE CACHE.
+    /// In particular, <paramref name="flushToDisk"/> set to <c>true</c> is an unconditional durability barrier,
+    /// even if this stream has not written any data itself.
+    /// </summary>
+    public override void Flush(bool flushToDisk) => _session.SynchronizeCache(_lun);
+
+    /// <summary>Asynchronously synchronizes the whole LUN, even if this stream has not written anything.</summary>
+    public override async Task FlushAsync(CancellationToken cancellationToken)
+        => await _session.SynchronizeCacheAsync(_lun, cancellationToken).ConfigureAwait(false);
 
     public override int Read(byte[] buffer, int offset, int count)
         => Read(buffer.AsSpan(offset, count));
@@ -92,12 +160,19 @@ internal class DiskStream : SparseStream
             throw new ArgumentException("I/O not aligned to block boundaries is not supported");
         }
 
-        var maxToRead = Math.Min((int)Math.Min(_length - _position, buffer.Length), _session.ActiveConnection.MaxInitiatorTransmitDataSegmentLength);
+        // At or past the end there is nothing to read: no command (this used to send a READ of 0 blocks, or fail
+        // past the end).
+        if (buffer.IsEmpty || _position >= _length)
+        {
+            return 0;
+        }
+
+        var maxToRead = (int)Math.Min(Math.Min(_length - _position, buffer.Length), _bytesPerCommand);
 
         var firstBlock = _position / _blockSize;
         var lastBlock = MathUtilities.Ceil(_position + maxToRead, _blockSize);
 
-        return _session.Read(_lun, firstBlock, checked((int)(lastBlock - firstBlock)), buffer[..maxToRead]);
+        return _session.ReadBlocks(_lun, firstBlock, checked((int)(lastBlock - firstBlock)), _blockSize, buffer[..maxToRead]);
     }
 
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
@@ -113,12 +188,17 @@ internal class DiskStream : SparseStream
             throw new ArgumentException("I/O not aligned to block boundaries is not supported");
         }
 
-        var maxToRead = Math.Min((int)Math.Min(_length - _position, buffer.Length), _session.ActiveConnection.MaxInitiatorTransmitDataSegmentLength);
+        if (buffer.IsEmpty || _position >= _length)
+        {
+            return new ValueTask<int>(0);
+        }
+
+        var maxToRead = (int)Math.Min(Math.Min(_length - _position, buffer.Length), _bytesPerCommand);
 
         var firstBlock = _position / _blockSize;
         var lastBlock = MathUtilities.Ceil(_position + maxToRead, _blockSize);
 
-        return _session.ReadAsync(_lun, firstBlock, checked((int)(lastBlock - firstBlock)), buffer[..maxToRead], cancellationToken);
+        return _session.ReadBlocksAsync(_lun, firstBlock, checked((int)(lastBlock - firstBlock)), _blockSize, buffer[..maxToRead], cancellationToken);
     }
 
     public override long Seek(long offset, SeekOrigin origin)
@@ -150,6 +230,12 @@ internal class DiskStream : SparseStream
     public override void Write(byte[] buffer, int offset, int count)
         => Write(buffer.AsSpan(offset, count));
 
+    /// <summary>
+    /// Writes whole blocks at the position, in as many WRITE commands as it takes, each of which the target must
+    /// complete in full (<see cref="Session.Write"/>).
+    /// </summary>
+    /// <remarks>If a command fails, the commands before it have written their blocks, and this stream's position has
+    /// moved past them; a caller through <see cref="Disk.Content"/> sees the position its own write started at.</remarks>
     public override void Write(ReadOnlySpan<byte> buffer)
     {
         if (!CanWrite)
@@ -168,10 +254,6 @@ internal class DiskStream : SparseStream
             throw new ArgumentException("I/O not aligned to block boundaries is not supported");
         }
 
-        var maxBytesPerWrite = _session.ImmediateData
-            ? _session.FirstBurstLength
-            : (_session.ActiveConnection.MaxTargetReceiveDataSegmentLength ?? _session.ActiveConnection.MaxInitiatorTransmitDataSegmentLength);
-
         var numWritten = 0;
 
         while (numWritten < buffer.Length)
@@ -179,7 +261,7 @@ internal class DiskStream : SparseStream
             checked
             {
                 var currentBlock = _position / _blockSize;
-                var maxWrite = Math.Min(buffer.Length - numWritten, maxBytesPerWrite);
+                var maxWrite = Math.Min(buffer.Length - numWritten, _bytesPerCommand);
                 var numBlocks = MathUtilities.Ceil(maxWrite, _blockSize);
 
                 var written = _session.Write(_lun, currentBlock, (int)numBlocks, _blockSize, buffer[numWritten..]);
@@ -198,6 +280,10 @@ internal class DiskStream : SparseStream
     public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
+    /// <summary>
+    /// Writes whole blocks at the position, as <see cref="Write(ReadOnlySpan{byte})"/>.
+    /// </summary>
+    /// <remarks>As for <see cref="Write(ReadOnlySpan{byte})"/>.</remarks>
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
         if (!CanWrite)
@@ -216,10 +302,6 @@ internal class DiskStream : SparseStream
             throw new ArgumentException("I/O not aligned to block boundaries is not supported");
         }
 
-        var maxBytesPerWrite = _session.ImmediateData
-            ? _session.FirstBurstLength
-            : (_session.ActiveConnection.MaxTargetReceiveDataSegmentLength ?? _session.ActiveConnection.MaxInitiatorTransmitDataSegmentLength);
-
         var numWritten = 0;
 
         while (numWritten < buffer.Length)
@@ -227,7 +309,7 @@ internal class DiskStream : SparseStream
             checked
             {
                 var currentBlock = _position / _blockSize;
-                var maxWrite = Math.Min(buffer.Length - numWritten, maxBytesPerWrite);
+                var maxWrite = Math.Min(buffer.Length - numWritten, _bytesPerCommand);
                 var numBlocks = MathUtilities.Ceil(maxWrite, _blockSize);
 
                 var written = await _session.WriteAsync(_lun, currentBlock, (int)numBlocks, _blockSize, buffer[numWritten..], cancellationToken).ConfigureAwait(false);

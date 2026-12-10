@@ -49,6 +49,33 @@ public abstract class SparseStream : CompatibilityStream
     public abstract IEnumerable<StreamExtent> Extents { get; }
 
     /// <summary>
+    /// Flushes pending changes, requesting synchronization with backing storage when supported.
+    /// </summary>
+    /// <param name="flushToDisk">Whether to request a disk flush from supporting backing streams.</param>
+    /// <remarks>
+    /// The default implementation calls <see cref="Flush()"/>. A stream without a stronger flush
+    /// contract cannot guarantee that its data has reached durable storage.
+    /// </remarks>
+    public virtual void Flush(bool flushToDisk) => Flush();
+
+    /// <summary>Forwards a flush without bypassing intervening sparse-stream wrappers.</summary>
+    protected static void FlushWrappedStream(Stream wrapped, bool flushToDisk)
+    {
+        if (wrapped is SparseStream sparse)
+        {
+            sparse.Flush(flushToDisk);
+        }
+        else if (wrapped is FileStream file)
+        {
+            file.Flush(flushToDisk);
+        }
+        else
+        {
+            wrapped.Flush();
+        }
+    }
+
+    /// <summary>
     /// Converts any stream into a sparse stream.
     /// </summary>
     /// <param name="stream">The stream to convert.</param>
@@ -148,6 +175,11 @@ public abstract class SparseStream : CompatibilityStream
     /// </remarks>
     public virtual void Clear(int count)
     {
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+
         byte[]? array = null;
 
         var buffer = count <= 512
@@ -184,6 +216,18 @@ public abstract class SparseStream : CompatibilityStream
     /// </remarks>
     public virtual async ValueTask ClearAsync(int count, CancellationToken cancellationToken)
     {
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        if (count == 0)
+        {
+            await WriteAsync(ReadOnlyMemory<byte>.Empty, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
         var buffer = ArrayPool<byte>.Shared.Rent(count);
         try
         {
@@ -208,10 +252,17 @@ public abstract class SparseStream : CompatibilityStream
     }
 
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-        new(Read(buffer.Span));
+        cancellationToken.IsCancellationRequested
+            ? new(Task.FromCanceled<int>(cancellationToken))
+            : new(Read(buffer.Span));
 
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return new(Task.FromCanceled(cancellationToken));
+        }
+
         Write(buffer.Span);
         return default;
     }
@@ -483,6 +534,16 @@ public abstract class SparseStream : CompatibilityStream
             }
         }
 
+        public override void Flush(bool flushToDisk)
+        {
+            CheckDisposed();
+
+            if (CanWrite)
+            {
+                FlushWrappedStream(_wrapped, flushToDisk);
+            }
+        }
+
         public override int Read(byte[] buffer, int offset, int count)
         {
             CheckDisposed();
@@ -681,6 +742,20 @@ public abstract class SparseStream : CompatibilityStream
             try
             {
                 content.Flush();
+            }
+            finally
+            {
+                _sync.Release();
+            }
+        }
+
+        public override void Flush(bool flushToDisk)
+        {
+            _sync.Wait();
+
+            try
+            {
+                content.Flush(flushToDisk);
             }
             finally
             {
